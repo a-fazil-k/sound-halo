@@ -251,7 +251,7 @@ class _AuroraRightWing(QWidget):
 
     def enterEvent(self, event) -> None:  # noqa: N802
         super().enterEvent(event)
-        if self._owner.dodge_cursor:
+        if self._owner.dodge_cursor and time.monotonic() >= self._owner._ignore_enter_until:
             self._owner._open_physical_split(
                 self._x_offset + int(event.position().x()),
                 int(event.position().y()),
@@ -309,6 +309,7 @@ class SoundHaloOverlay(QWidget):
         self._portal_feather_radius: float = 48.0
         self._last_pointer_pos: Tuple[int, int] | None = self._pointer_reader.get_pos()
         self._last_pointer_move_ts: float = 0.0
+        self._ignore_enter_until: float = 0.0
         self._screen_x: int = 0
         self._screen_y: int = 0
         self._full_width: int = 1920
@@ -409,13 +410,15 @@ class SoundHaloOverlay(QWidget):
             self._portal_x = None
             self._portal_y = None
             self._left_x_offset = 0
+            # Suppress synthetic EnterNotify emitted by XWayland when expanding back over a stale cursor
+            self._ignore_enter_until = time.monotonic() + 0.18
             self._right_wing.hide()
             self.setGeometry(self._screen_x, self._screen_y, self._full_width, self.hud_height)
             self.update()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         super().enterEvent(event)
-        if self.dodge_cursor:
+        if self.dodge_cursor and time.monotonic() >= self._ignore_enter_until:
             self._open_physical_split(
                 self._left_x_offset + int(event.position().x()),
                 int(event.position().y()),
