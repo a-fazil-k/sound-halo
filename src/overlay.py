@@ -1,8 +1,9 @@
-"""Frameless, click-through 60 FPS neon screen-edge audio visualizer & Now Playing card."""
+"""Frameless, click-through 60 FPS vibrant neon aurora & audio spectrum HUD."""
 
 from __future__ import annotations
 
-from typing import List
+import math
+from typing import List, Tuple
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import (
@@ -14,8 +15,18 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QRadialGradient,
 )
 from PyQt6.QtWidgets import QWidget
+
+
+DEFAULT_NEON_PALETTE = [
+    "#FF2E93",  # Hot Neon Magenta
+    "#FF9F1C",  # Electric Amber
+    "#00FF88",  # Neon Mint
+    "#00D4FF",  # Cyber Cyan
+    "#A855F7",  # Vivid Violet
+]
 
 
 def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
@@ -29,14 +40,14 @@ def _lerp_color(c1: QColor, c2: QColor, t: float) -> QColor:
 
 
 class SoundHaloOverlay(QWidget):
-    """Click-through translucent neon audio visualizer along the screen edge."""
+    """Click-through translucent 60 FPS neon aurora/wave/bars visualizer along the screen edge."""
 
     def __init__(
         self,
         num_bands: int = 48,
         style: str = "bars",
         edge: str = "bottom",
-        height: int = 112,
+        height: int = 156,
         colors: List[str] | None = None,
         show_now_playing: bool = True,
         mirror: bool = True,
@@ -46,11 +57,11 @@ class SoundHaloOverlay(QWidget):
         self.num_bands = num_bands
         self.style_mode = style.strip().lower()
         self.edge = edge.strip().lower()
-        self.hud_height = max(64, height)
+        self.hud_height = max(84, height)
         self.show_now_playing = show_now_playing
         self.mirror = mirror
 
-        palette_hex = colors if colors and len(colors) >= 2 else ["#00FF88", "#00D4FF", "#B975FF"]
+        palette_hex = colors if colors and len(colors) >= 2 else DEFAULT_NEON_PALETTE
         self.palette = [QColor(c) for c in palette_hex]
 
         self._target_bands: List[float] = [0.0] * num_bands
@@ -58,8 +69,12 @@ class SoundHaloOverlay(QWidget):
         self._peak_caps: List[float] = [0.0] * num_bands
         self._bass: float = 0.0
         self._smooth_bass: float = 0.0
+        self._smooth_mid: float = 0.0
+        self._smooth_high: float = 0.0
         self._audio_active: bool = False
         self._visibility_alpha: float = 0.0
+        self._phase: float = 0.0
+        self._color_shift: float = 0.0
 
         self._track_title: str = ""
         self._track_artist: str = ""
@@ -75,7 +90,7 @@ class SoundHaloOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self._sync_geometry()
 
-        # 60 FPS smooth physics animation loop
+        # 60 FPS animation loop
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._tick)
@@ -84,7 +99,7 @@ class SoundHaloOverlay(QWidget):
     def _sync_geometry(self) -> None:
         screen = QGuiApplication.primaryScreen()
         if screen is None:
-            self.setGeometry(0, 968, 1920, self.hud_height)
+            self.setGeometry(0, 924, 1920, self.hud_height)
             return
         geo = screen.geometry()
         if self.edge == "top":
@@ -97,13 +112,29 @@ class SoundHaloOverlay(QWidget):
                 self.hud_height,
             )
 
-    def _sample_palette(self, t: float) -> QColor:
-        if len(self.palette) == 1:
-            return QColor(self.palette[0])
-        scaled = max(0.0, min(1.0, t)) * (len(self.palette) - 1)
-        idx = min(int(scaled), len(self.palette) - 2)
-        frac = scaled - idx
-        return _lerp_color(self.palette[idx], self.palette[idx + 1], frac)
+    def _sample_palette(self, t: float, alpha: int = 255) -> QColor:
+        """Cyclic smooth color sampling so the neon rainbow drifts seamlessly without seams."""
+        n = len(self.palette)
+        if n == 1:
+            c = QColor(self.palette[0])
+            c.setAlpha(alpha)
+            return c
+        pos = (t + self._color_shift) % 1.0
+        scaled = pos * n
+        i0 = int(scaled) % n
+        i1 = (i0 + 1) % n
+        frac = scaled - int(scaled)
+        c = _lerp_color(self.palette[i0], self.palette[i1], frac)
+        c.setAlpha(max(0, min(255, alpha)))
+        return c
+
+    def _make_horizontal_gradient(self, w: float, alpha: int, shift_offset: float = 0.0) -> QLinearGradient:
+        grad = QLinearGradient(0.0, 0.0, w, 0.0)
+        stops = 8
+        for i in range(stops + 1):
+            frac = i / stops
+            grad.setColorAt(frac, self._sample_palette(frac + shift_offset, alpha=alpha))
+        return grad
 
     @pyqtSlot(list, float, bool)
     def update_spectrum(self, bands: list, bass: float, is_active: bool) -> None:
@@ -119,28 +150,36 @@ class SoundHaloOverlay(QWidget):
         self._track_playing = is_playing
 
     def _tick(self) -> None:
-        # Smooth visibility fade-in / fade-out on silence
         target_alpha = 1.0 if (self._audio_active or self._track_playing) else 0.0
-        alpha_step = 0.08 if target_alpha > self._visibility_alpha else 0.035
+        alpha_step = 0.09 if target_alpha > self._visibility_alpha else 0.035
         self._visibility_alpha += (target_alpha - self._visibility_alpha) * alpha_step
         if self._visibility_alpha < 0.005 and target_alpha == 0.0:
             self._visibility_alpha = 0.0
 
-        # Bass smoothing
-        self._smooth_bass += (self._bass - self._smooth_bass) * 0.25
+        # Advance organic wave & neon color drift faster on punchy beats
+        beat_drive = 0.045 + 0.085 * self._smooth_bass
+        self._phase += beat_drive
+        self._color_shift = (self._color_shift + 0.0018 + 0.0025 * self._smooth_bass) % 1.0
 
-        # Fast attack, velvety decay + gravity peak caps
+        # Smooth attack/decay per band + falling peak caps
         for i in range(self.num_bands):
             tgt = self._target_bands[i] if self._audio_active else 0.0
             cur = self._display_bands[i]
-            rate = 0.55 if tgt > cur else 0.16
+            rate = 0.56 if tgt > cur else 0.15
             nxt = cur + (tgt - cur) * rate
             self._display_bands[i] = nxt if nxt > 0.002 else 0.0
 
             if nxt >= self._peak_caps[i]:
                 self._peak_caps[i] = nxt
             else:
-                self._peak_caps[i] = max(0.0, self._peak_caps[i] - 0.012)
+                self._peak_caps[i] = max(0.0, self._peak_caps[i] - 0.011)
+
+        third = max(1, self.num_bands // 3)
+        mid_energy = sum(self._display_bands[third : 2 * third]) / third
+        high_energy = sum(self._display_bands[2 * third :]) / max(1, self.num_bands - 2 * third)
+        self._smooth_bass += (self._bass - self._smooth_bass) * 0.28
+        self._smooth_mid += (mid_energy - self._smooth_mid) * 0.22
+        self._smooth_high += (high_energy - self._smooth_high) * 0.22
 
         if self._visibility_alpha > 0.0:
             if not self.isVisible():
@@ -151,8 +190,8 @@ class SoundHaloOverlay(QWidget):
         elif self.isVisible():
             self.hide()
 
-    def _build_visual_values(self) -> tuple[List[float], List[float]]:
-        """Optionally mirror bass into the center and treble toward both screen edges."""
+    def _build_visual_values(self) -> Tuple[List[float], List[float]]:
+        """Mirror bass in the center and sweep mids/highs symmetrically toward both edges."""
         if not self.mirror:
             return self._display_bands, self._peak_caps
         half = self.num_bands // 2
@@ -160,23 +199,179 @@ class SoundHaloOverlay(QWidget):
         peaks = self._peak_caps[:half]
         return list(reversed(vals)) + vals, list(reversed(peaks)) + peaks
 
-    def _draw_ambient_halo(self, painter: QPainter, w: float, h: float, alpha_mul: float) -> None:
-        glow_h = h * (0.35 + 0.45 * self._smooth_bass)
-        if self.edge == "top":
-            grad = QLinearGradient(0.0, 0.0, 0.0, glow_h)
-        else:
-            grad = QLinearGradient(0.0, h, 0.0, h - glow_h)
+    def _smooth_curve_path(self, pts: List[QPointF]) -> QPainterPath:
+        path = QPainterPath()
+        if not pts:
+            return path
+        path.moveTo(pts[0])
+        for i in range(1, len(pts)):
+            mid = QPointF(
+                (pts[i - 1].x() + pts[i].x()) * 0.5,
+                (pts[i - 1].y() + pts[i].y()) * 0.5,
+            )
+            path.quadTo(pts[i - 1], mid)
+        path.lineTo(pts[-1])
+        return path
 
-        c_mid = self._sample_palette(0.35)
-        peak_a = int((48 + 75 * self._smooth_bass) * alpha_mul)
-        grad.setColorAt(0.0, QColor(c_mid.red(), c_mid.green(), c_mid.blue(), peak_a))
-        grad.setColorAt(1.0, QColor(c_mid.red(), c_mid.green(), c_mid.blue(), 0))
+    def _build_organic_wave_points(
+        self,
+        w: float,
+        h: float,
+        vals: List[float],
+        amp_scale: float,
+        freq_mult: float,
+        phase_offset: float,
+        ripple_strength: float,
+    ) -> List[QPointF]:
+        """Combine live FFT spectrum with flowing harmonic ripples for organic wave motion."""
+        n = len(vals)
+        base_y = 4.0 if self.edge == "top" else (h - 4.0)
+        sign = 1.0 if self.edge == "top" else -1.0
+        max_h = h * amp_scale
+
+        pts: List[QPointF] = []
+        for i in range(n):
+            u = i / max(1, n - 1)
+            # Soft edge taper so ends tuck gracefully into the corners
+            edge_env = math.sin(u * math.pi) ** 0.45
+            spec = vals[i]
+
+            # Two layered harmonic waves modulated by live music energy
+            energy = 0.22 + 0.55 * self._smooth_bass + 0.45 * self._smooth_mid
+            ripple = (
+                0.55 * math.sin(u * math.pi * freq_mult + self._phase + phase_offset)
+                + 0.35 * math.cos(u * math.pi * (freq_mult * 1.65) - self._phase * 1.35 + phase_offset)
+            )
+            ripple_norm = (ripple + 1.0) * 0.5 * ripple_strength * energy
+
+            height_val = min(1.0, (spec * 0.85 + ripple_norm)) * (0.35 + 0.65 * edge_env)
+            y = base_y + sign * (4.0 + height_val * max_h)
+            pts.append(QPointF(u * w, y))
+        return pts
+
+    def _draw_bloom_orbs(self, painter: QPainter, w: float, h: float, alpha_mul: float) -> None:
+        """Draw vibrant drifting radial color blooms pulsing with bass, mids, and highs."""
+        base_y = 0.0 if self.edge == "top" else h
+        energies = [
+            (0.16, self._smooth_high, 0.05),
+            (0.36, self._smooth_mid, 0.28),
+            (0.50, self._smooth_bass, 0.52),
+            (0.64, self._smooth_mid, 0.72),
+            (0.84, self._smooth_high, 0.90),
+        ]
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(grad))
-        if self.edge == "top":
-            painter.drawRect(QRectF(0.0, 0.0, w, glow_h))
-        else:
-            painter.drawRect(QRectF(0.0, h - glow_h, w, glow_h))
+        for pos_x, energy, color_pos in energies:
+            drift_x = pos_x + 0.045 * math.sin(self._phase * 0.7 + color_pos * 6.28)
+            cx = drift_x * w
+            radius = h * (0.75 + 0.85 * energy)
+            col = self._sample_palette(color_pos, alpha=int((75 + 115 * energy) * alpha_mul))
+            grad = QRadialGradient(QPointF(cx, base_y), radius)
+            grad.setColorAt(0.0, col)
+            grad.setColorAt(0.55, QColor(col.red(), col.green(), col.blue(), int(col.alpha() * 0.42)))
+            grad.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), 0))
+            painter.setBrush(QBrush(grad))
+            painter.drawEllipse(QPointF(cx, base_y), radius * 1.45, radius)
+
+    def _draw_aurora_halo(self, painter: QPainter, w: float, h: float, alpha_mul: float) -> None:
+        """Vibrant multi-layer wavy neon aurora for --style halo."""
+        vals, _ = self._build_visual_values()
+        if len(vals) < 2:
+            return
+
+        base_y = 0.0 if self.edge == "top" else h
+
+        # 1. Pulsing radial color blooms underneath
+        self._draw_bloom_orbs(painter, w, h, alpha_mul)
+
+        # 2. Back aurora wave (wider, softer, offset color shift)
+        back_pts = self._build_organic_wave_points(
+            w, h, vals, amp_scale=0.76, freq_mult=3.2, phase_offset=1.7, ripple_strength=0.42
+        )
+        back_curve = self._smooth_curve_path(back_pts)
+        back_fill = QPainterPath(back_curve)
+        back_fill.lineTo(w, base_y)
+        back_fill.lineTo(0.0, base_y)
+        back_fill.closeSubpath()
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(self._make_horizontal_gradient(w, int(88 * alpha_mul), shift_offset=0.35)))
+        painter.drawPath(back_fill)
+
+        # Soft outer glow stroke for back wave
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(130 * alpha_mul), shift_offset=0.35)), 9.0))
+        painter.drawPath(back_curve)
+
+        # 3. Foreground primary neon aurora wave (crisp, lively, vivid)
+        front_pts = self._build_organic_wave_points(
+            w, h, vals, amp_scale=0.68, freq_mult=4.4, phase_offset=0.0, ripple_strength=0.34
+        )
+        front_curve = self._smooth_curve_path(front_pts)
+        front_fill = QPainterPath(front_curve)
+        front_fill.lineTo(w, base_y)
+        front_fill.lineTo(0.0, base_y)
+        front_fill.closeSubpath()
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(self._make_horizontal_gradient(w, int(115 * alpha_mul), shift_offset=0.0)))
+        painter.drawPath(front_fill)
+
+        # Layered neon glow + crisp bright core line
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(125 * alpha_mul), shift_offset=0.0)), 11.0))
+        painter.drawPath(front_curve)
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(245 * alpha_mul), shift_offset=0.0)), 3.2))
+        painter.drawPath(front_curve)
+
+        # Subtle white-hot shimmer highlight on punchy peaks
+        shimmer_alpha = int((60 + 135 * self._smooth_bass) * alpha_mul)
+        painter.setPen(QPen(QColor(255, 255, 255, shimmer_alpha), 1.3))
+        painter.drawPath(front_curve)
+
+    def _draw_wave(self, painter: QPainter, w: float, h: float, alpha_mul: float) -> None:
+        """Crisp dual-ribbon neon spectrum wave with crest highlights."""
+        vals, _ = self._build_visual_values()
+        if len(vals) < 2:
+            return
+
+        base_y = 4.0 if self.edge == "top" else (h - 4.0)
+        self._draw_bloom_orbs(painter, w, h, alpha_mul * 0.65)
+
+        pts_back = self._build_organic_wave_points(
+            w, h, vals, amp_scale=0.72, freq_mult=5.0, phase_offset=2.1, ripple_strength=0.22
+        )
+        curve_back = self._smooth_curve_path(pts_back)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(145 * alpha_mul), shift_offset=0.4)), 4.5))
+        painter.drawPath(curve_back)
+
+        pts = self._build_organic_wave_points(
+            w, h, vals, amp_scale=0.78, freq_mult=3.6, phase_offset=0.0, ripple_strength=0.16
+        )
+        curve = self._smooth_curve_path(pts)
+
+        fill_path = QPainterPath(curve)
+        fill_path.lineTo(w, base_y)
+        fill_path.lineTo(0.0, base_y)
+        fill_path.closeSubpath()
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(self._make_horizontal_gradient(w, int(115 * alpha_mul))))
+        painter.drawPath(fill_path)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(115 * alpha_mul))), 10.0))
+        painter.drawPath(curve)
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(250 * alpha_mul))), 3.4))
+        painter.drawPath(curve)
+
+        # Glowing dots on strong spectrum crests
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i, pt in enumerate(pts):
+            if vals[i] > 0.45:
+                dot_col = self._sample_palette(i / max(1, len(pts) - 1), alpha=int(230 * alpha_mul))
+                painter.setBrush(dot_col)
+                painter.drawEllipse(pt, 3.6, 3.6)
 
     def _draw_bars(self, painter: QPainter, w: float, h: float, alpha_mul: float) -> None:
         vals, peaks = self._build_visual_values()
@@ -184,87 +379,46 @@ class SoundHaloOverlay(QWidget):
         if n == 0:
             return
 
+        self._draw_bloom_orbs(painter, w, h, alpha_mul * 0.55)
+
         side_pad = 36.0
         usable_w = max(100.0, w - side_pad * 2.0)
         slot_w = usable_w / n
-        bar_w = max(4.0, slot_w * 0.56)
+        bar_w = max(4.5, slot_w * 0.58)
         max_bar_h = h * 0.72
         base_pad = 6.0
 
         painter.setPen(Qt.PenStyle.NoPen)
         for i, (val, pk) in enumerate(zip(vals, peaks)):
             t = i / max(1, n - 1)
-            col = self._sample_palette(t)
-            bar_h = max(2.0, val * max_bar_h)
+            col = self._sample_palette(t, alpha=255)
+            bar_h = max(3.0, val * max_bar_h)
             x = side_pad + i * slot_w + (slot_w - bar_w) * 0.5
 
             if self.edge == "top":
                 y_bar = base_pad
                 grad = QLinearGradient(x, y_bar, x, y_bar + bar_h)
-                grad.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(230 * alpha_mul)))
-                grad.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), int(95 * alpha_mul)))
+                grad.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(245 * alpha_mul)))
+                grad.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), int(115 * alpha_mul)))
                 painter.setBrush(QBrush(grad))
                 painter.drawRoundedRect(QRectF(x, y_bar, bar_w, bar_h), bar_w * 0.45, bar_w * 0.45)
 
                 if pk > 0.03:
                     py = base_pad + pk * max_bar_h + 2.0
-                    painter.setBrush(QColor(255, 255, 255, int(195 * alpha_mul)))
-                    painter.drawRoundedRect(QRectF(x, py, bar_w, 3.0), 1.5, 1.5)
+                    painter.setBrush(QColor(255, 255, 255, int(215 * alpha_mul)))
+                    painter.drawRoundedRect(QRectF(x, py, bar_w, 3.2), 1.6, 1.6)
             else:
                 y_bar = h - base_pad - bar_h
                 grad = QLinearGradient(x, h - base_pad, x, y_bar)
-                grad.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(110 * alpha_mul)))
-                grad.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), int(235 * alpha_mul)))
+                grad.setColorAt(0.0, QColor(col.red(), col.green(), col.blue(), int(125 * alpha_mul)))
+                grad.setColorAt(1.0, QColor(col.red(), col.green(), col.blue(), int(248 * alpha_mul)))
                 painter.setBrush(QBrush(grad))
                 painter.drawRoundedRect(QRectF(x, y_bar, bar_w, bar_h), bar_w * 0.45, bar_w * 0.45)
 
                 if pk > 0.03:
-                    py = h - base_pad - pk * max_bar_h - 5.0
-                    painter.setBrush(QColor(255, 255, 255, int(205 * alpha_mul)))
-                    painter.drawRoundedRect(QRectF(x, py, bar_w, 3.0), 1.5, 1.5)
-
-    def _draw_wave(self, painter: QPainter, w: float, h: float, alpha_mul: float) -> None:
-        vals, _ = self._build_visual_values()
-        n = len(vals)
-        if n < 2:
-            return
-
-        max_h = h * 0.70
-        base_y = 6.0 if self.edge == "top" else (h - 6.0)
-        sign = 1.0 if self.edge == "top" else -1.0
-
-        pts = [
-            QPointF((i / (n - 1)) * w, base_y + sign * (vals[i] * max_h))
-            for i in range(n)
-        ]
-
-        curve = QPainterPath()
-        curve.moveTo(pts[0])
-        for i in range(1, n):
-            mid = QPointF((pts[i - 1].x() + pts[i].x()) * 0.5, (pts[i - 1].y() + pts[i].y()) * 0.5)
-            curve.quadTo(pts[i - 1], mid)
-        curve.lineTo(pts[-1])
-
-        fill_path = QPainterPath(curve)
-        fill_path.lineTo(w, base_y)
-        fill_path.lineTo(0.0, base_y)
-        fill_path.closeSubpath()
-
-        horiz = QLinearGradient(0.0, 0.0, w, 0.0)
-        for idx, col in enumerate(self.palette):
-            pos = idx / max(1, len(self.palette) - 1)
-            horiz.setColorAt(pos, QColor(col.red(), col.green(), col.blue(), int(85 * alpha_mul)))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(horiz))
-        painter.drawPath(fill_path)
-
-        stroke_grad = QLinearGradient(0.0, 0.0, w, 0.0)
-        for idx, col in enumerate(self.palette):
-            pos = idx / max(1, len(self.palette) - 1)
-            stroke_grad.setColorAt(pos, QColor(col.red(), col.green(), col.blue(), int(240 * alpha_mul)))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QBrush(stroke_grad), 3.0))
-        painter.drawPath(curve)
+                    py = h - base_pad - pk * max_bar_h - 5.5
+                    painter.setBrush(QColor(255, 255, 255, int(225 * alpha_mul)))
+                    painter.drawRoundedRect(QRectF(x, py, bar_w, 3.2), 1.6, 1.6)
 
     def _draw_now_playing_pill(self, painter: QPainter, w: float, h: float, alpha_mul: float) -> None:
         if not self.show_now_playing or not self._track_title or not self._track_playing:
@@ -280,20 +434,19 @@ class SoundHaloOverlay(QWidget):
         pill_w = min(380.0, fm.horizontalAdvance(label) + 46.0)
         pill_h = 30.0
         pill_x = w - pill_w - 22.0
-        pill_y = (h - pill_h - 10.0) if self.edge == "top" else 8.0
+        pill_y = (h - pill_h - 10.0) if self.edge == "top" else 10.0
 
-        accent = self._sample_palette(0.2)
-        painter.setBrush(QBrush(QColor(18, 18, 24, int(218 * alpha_mul))))
-        painter.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), int(210 * alpha_mul)), 1.5))
+        accent = self._sample_palette(0.15, alpha=int(230 * alpha_mul))
+        painter.setBrush(QBrush(QColor(18, 18, 26, int(224 * alpha_mul))))
+        painter.setPen(QPen(accent, 1.6))
         painter.drawRoundedRect(QRectF(pill_x, pill_y, pill_w, pill_h), 10.0, 10.0)
 
-        # Pulsing music dot
-        dot_r = 4.0 + 2.5 * self._smooth_bass
+        dot_r = 4.0 + 2.6 * self._smooth_bass
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), int(240 * alpha_mul)))
+        painter.setBrush(accent)
         painter.drawEllipse(QPointF(pill_x + 16.0, pill_y + pill_h * 0.5), dot_r, dot_r)
 
-        painter.setPen(QColor(238, 242, 248, int(240 * alpha_mul)))
+        painter.setPen(QColor(240, 244, 250, int(242 * alpha_mul)))
         painter.drawText(
             QRectF(pill_x + 28.0, pill_y, pill_w - 38.0, pill_h),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -313,12 +466,10 @@ class SoundHaloOverlay(QWidget):
         h = float(self.height())
         alpha_mul = self._visibility_alpha
 
-        self._draw_ambient_halo(painter, w, h, alpha_mul)
-
         if self.style_mode == "wave":
             self._draw_wave(painter, w, h, alpha_mul)
         elif self.style_mode == "halo":
-            pass  # Ambient halo already drawn
+            self._draw_aurora_halo(painter, w, h, alpha_mul)
         else:
             self._draw_bars(painter, w, h, alpha_mul)
 
