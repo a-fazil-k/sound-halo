@@ -1,0 +1,11 @@
+{
+  "style": "bars",
+  "edge": "bottom",
+  "height": 112,
+  "num_bands": 48,
+  "sensitivity": 1.0,
+  "mirror": true,
+  "show_now_playing": true,
+  "colors": ["#00FF88", "#00D4FF", "#B975FF"],
+  "audio_device": null
+}
