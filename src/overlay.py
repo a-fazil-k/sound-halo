@@ -252,12 +252,18 @@ class _AuroraRightWing(QWidget):
     def enterEvent(self, event) -> None:  # noqa: N802
         super().enterEvent(event)
         if self._owner.dodge_cursor:
-            self._owner._open_physical_split(self._x_offset + int(event.position().x()))
+            self._owner._open_physical_split(
+                self._x_offset + int(event.position().x()),
+                int(event.position().y()),
+            )
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         super().mouseMoveEvent(event)
         if self._owner.dodge_cursor:
-            self._owner._open_physical_split(self._x_offset + int(event.position().x()))
+            self._owner._open_physical_split(
+                self._x_offset + int(event.position().x()),
+                int(event.position().y()),
+            )
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
@@ -298,7 +304,9 @@ class SoundHaloOverlay(QWidget):
 
         self._pointer_reader = _X11PointerReader()
         self._portal_x: int | None = None
-        self._portal_half_width: int = 120
+        self._portal_y: int | None = None
+        self._portal_half_width: int = 28
+        self._portal_feather_radius: float = 48.0
         self._portal_until: float = 0.0
         self._screen_x: int = 0
         self._screen_y: int = 0
@@ -352,18 +360,16 @@ class SoundHaloOverlay(QWidget):
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start()
 
-    def _open_physical_split(self, local_x: int) -> None:
-        """Physically split into Left + Right windows leaving a 240px empty-air gap under the cursor.
-
-        Because no X11/Wayland window exists inside the gap, GNOME Mutter 42.9 passes 100% of
-        clicks directly to tabs, address bars, and window buttons underneath.
-        """
+    def _open_physical_split(self, local_x: int, local_y: int | None = None) -> None:
+        """Open a compact 56px clickable gap + soft circular visual halo around the mouse cursor."""
         w = self._full_width
         h = self.hud_height
         lx = max(0, min(w, int(local_x)))
-        self._portal_until = time.monotonic() + 1.4
+        ly = max(0, min(h, int(local_y))) if local_y is not None else (self._portal_y if self._portal_y is not None else h // 2)
+        self._portal_until = time.monotonic() + 1.1
+        self._portal_y = ly
 
-        if self._portal_x is not None and abs(lx - self._portal_x) < 14:
+        if self._portal_x is not None and abs(lx - self._portal_x) < 4:
             return
         self._portal_x = lx
 
@@ -371,8 +377,7 @@ class SoundHaloOverlay(QWidget):
         right_x = min(w, lx + self._portal_half_width)
         right_w = max(0, w - right_x)
 
-        if left_w >= 32 and right_w >= 32:
-            # Two wings straddling the cursor
+        if left_w >= 16 and right_w >= 16:
             self._left_x_offset = 0
             self.setGeometry(self._screen_x, self._screen_y, left_w, h)
             if self._visibility_alpha > 0.0 and not self.isVisible():
@@ -381,15 +386,13 @@ class SoundHaloOverlay(QWidget):
             self._right_wing.setGeometry(self._screen_x + right_x, self._screen_y, right_w, h)
             if self._visibility_alpha > 0.0 and not self._right_wing.isVisible():
                 self._right_wing.show()
-        elif left_w >= 32:
-            # Cursor near right edge -> keep only left wing
+        elif left_w >= 16:
             self._right_wing.hide()
             self._left_x_offset = 0
             self.setGeometry(self._screen_x, self._screen_y, left_w, h)
             if self._visibility_alpha > 0.0 and not self.isVisible():
                 self.show()
-        elif right_w >= 32:
-            # Cursor near left edge -> move main window to right side, hide companion
+        elif right_w >= 16:
             self._right_wing.hide()
             self._left_x_offset = right_x
             self.setGeometry(self._screen_x + right_x, self._screen_y, right_w, h)
@@ -403,6 +406,7 @@ class SoundHaloOverlay(QWidget):
     def _close_physical_split(self) -> None:
         if self._portal_x is not None:
             self._portal_x = None
+            self._portal_y = None
             self._left_x_offset = 0
             self._right_wing.hide()
             self.setGeometry(self._screen_x, self._screen_y, self._full_width, self.hud_height)
@@ -411,17 +415,26 @@ class SoundHaloOverlay(QWidget):
     def enterEvent(self, event) -> None:  # noqa: N802
         super().enterEvent(event)
         if self.dodge_cursor:
-            self._open_physical_split(self._left_x_offset + int(event.position().x()))
+            self._open_physical_split(
+                self._left_x_offset + int(event.position().x()),
+                int(event.position().y()),
+            )
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         super().mouseMoveEvent(event)
         if self.dodge_cursor:
-            self._open_physical_split(self._left_x_offset + int(event.position().x()))
+            self._open_physical_split(
+                self._left_x_offset + int(event.position().x()),
+                int(event.position().y()),
+            )
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         super().mousePressEvent(event)
         if self.dodge_cursor:
-            self._open_physical_split(self._left_x_offset + int(event.position().x()))
+            self._open_physical_split(
+                self._left_x_offset + int(event.position().x()),
+                int(event.position().y()),
+            )
 
     def _reapply_ghost_state(self) -> None:
         if os.environ.get("QT_QPA_PLATFORM") == "xcb" and self.isVisible():
@@ -514,8 +527,9 @@ class SoundHaloOverlay(QWidget):
 
         if near_strip:
             local_x = int(round((cx / dpr) - self._screen_x))
-            self._open_physical_split(local_x)
-        elif self._portal_x is not None and now >= self._portal_until - 0.9:
+            local_y = int(round((cy / dpr) - self._screen_y))
+            self._open_physical_split(local_x, local_y)
+        elif self._portal_x is not None and now >= self._portal_until - 0.8:
             self._close_physical_split()
 
     def _tick(self) -> None:
@@ -862,6 +876,21 @@ class SoundHaloOverlay(QWidget):
 
         pill_alpha = min(0.82, self._visibility_alpha * (self.master_opacity + 0.25))
         self._draw_now_playing_pill(painter, w, h, pill_alpha)
+
+        # Feather the vertical wing edges into a soft small round circle around the pointer
+        if self._portal_x is not None:
+            px = float(self._portal_x)
+            py = float(self._portal_y if self._portal_y is not None else (h * 0.5))
+            r = self._portal_feather_radius
+            erase = QRadialGradient(QPointF(px, py), r)
+            erase.setColorAt(0.0, QColor(0, 0, 0, 255))
+            erase.setColorAt(0.58, QColor(0, 0, 0, 220))
+            erase.setColorAt(1.0, QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(erase))
+            painter.drawEllipse(QPointF(px, py), r, r)
+
         painter.end()
 
     def paintEvent(self, event) -> None:  # noqa: N802
