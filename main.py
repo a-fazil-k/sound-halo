@@ -85,11 +85,12 @@ def main() -> int:
         num_bands=num_bands,
         style=style,
         edge=edge,
-        height=int(config.get("height", 168)),
+        height=int(config.get("height", 136)),
         opacity=float(config.get("opacity", 0.42)),
         colors=config.get("colors"),
         show_now_playing=bool(config.get("show_now_playing", True)),
         mirror=bool(config.get("mirror", True)),
+        dodge_cursor=config.get("dodge_cursor", "auto"),
     )
     audio_thread = AudioSpectrumThread(
         num_bands=num_bands,
@@ -114,7 +115,7 @@ def main() -> int:
 
     def shutdown() -> None:
         logger.info("Shutting down SoundHalo HUD...")
-        overlay.hide()
+        overlay.close()
         audio_thread.stop()
         if now_playing_thread is not None:
             now_playing_thread.stop()

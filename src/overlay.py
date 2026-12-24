@@ -43,6 +43,79 @@ class _XClientMessageEvent(ctypes.Structure):
     ]
 
 
+class _X11PointerReader:
+    """Lightweight persistent X11 pointer reader for smart cursor-dodge on GNOME Wayland/XWayland."""
+
+    def __init__(self) -> None:
+        self._libx11 = None
+        self._dpy = None
+        self._root = 0
+        self._failed = False
+
+    def _ensure_open(self) -> bool:
+        if self._failed or not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
+            return False
+        if self._dpy is not None:
+            return True
+        try:
+            lib = ctypes.cdll.LoadLibrary("libX11.so.6")
+            lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            lib.XOpenDisplay.restype = ctypes.c_void_p
+            lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            lib.XDefaultRootWindow.restype = ctypes.c_ulong
+            lib.XQueryPointer.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint),
+            ]
+            lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            dpy = lib.XOpenDisplay(None)
+            if not dpy:
+                self._failed = True
+                return False
+            self._libx11 = lib
+            self._dpy = dpy
+            self._root = lib.XDefaultRootWindow(dpy)
+            return True
+        except Exception as exc:
+            logger.debug("X11PointerReader unavailable: %s", exc)
+            self._failed = True
+            return False
+
+    def get_pos(self) -> Tuple[int, int] | None:
+        if not self._ensure_open():
+            return None
+        rr, cr = ctypes.c_ulong(), ctypes.c_ulong()
+        rx, ry, wx, wy = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        mask = ctypes.c_uint()
+        ok = self._libx11.XQueryPointer(
+            self._dpy,
+            self._root,
+            ctypes.byref(rr),
+            ctypes.byref(cr),
+            ctypes.byref(rx),
+            ctypes.byref(ry),
+            ctypes.byref(wx),
+            ctypes.byref(wy),
+            ctypes.byref(mask),
+        )
+        return (rx.value, ry.value) if ok else None
+
+    def close(self) -> None:
+        if self._dpy is not None and self._libx11 is not None:
+            try:
+                self._libx11.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+            self._dpy = None
+
+
 def apply_x11_ghost_overlay(win_id: int) -> bool:
     """Configure X11/XWayland EWMH always-on-top + sticky + XFixes empty ShapeInput click-through."""
     if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
@@ -149,11 +222,12 @@ class SoundHaloOverlay(QWidget):
         num_bands: int = 48,
         style: str = "halo",
         edge: str = "top",
-        height: int = 168,
+        height: int = 136,
         opacity: float = 0.42,
         colors: List[str] | None = None,
         show_now_playing: bool = True,
         mirror: bool = True,
+        dodge_cursor: str | bool = "auto",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -164,6 +238,17 @@ class SoundHaloOverlay(QWidget):
         self.master_opacity = max(0.12, min(1.0, float(opacity)))
         self.show_now_playing = show_now_playing
         self.mirror = mirror
+
+        if isinstance(dodge_cursor, str) and dodge_cursor.strip().lower() == "auto":
+            # Ubuntu 22.04 GNOME Wayland + XWayland ignores ShapeInput click-through,
+            # so auto-enable proximity cursor dodge on Wayland while keeping pure X11 solid.
+            self.dodge_cursor = os.environ.get("XDG_SESSION_TYPE", "").strip().lower() == "wayland"
+        else:
+            self.dodge_cursor = bool(dodge_cursor)
+
+        self._pointer_reader = _X11PointerReader()
+        self._cursor_dodging = False
+        self._dodge_tick_counter = 0
 
         palette_hex = colors if colors and len(colors) >= 2 else DEFAULT_NEON_PALETTE
         self.palette = [QColor(c) for c in palette_hex]
@@ -266,7 +351,49 @@ class SoundHaloOverlay(QWidget):
         self._track_artist = artist
         self._track_playing = is_playing
 
+    def _check_cursor_dodge(self) -> None:
+        """Instantly hide the overlay whenever the pointer approaches it on GNOME Wayland."""
+        if not self.dodge_cursor:
+            return
+        pos = self._pointer_reader.get_pos()
+        if pos is None:
+            return
+        _, cy = pos
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        top_y = self.y() * dpr
+        bot_y = (self.y() + self.height()) * dpr
+        enter_margin = 28.0 * dpr
+        leave_margin = 48.0 * dpr
+
+        if self._cursor_dodging:
+            if self.edge == "top":
+                still_near = cy <= (bot_y + leave_margin)
+            else:
+                still_near = cy >= (top_y - leave_margin)
+            if not still_near:
+                self._cursor_dodging = False
+                self._visibility_alpha = 0.0
+        else:
+            if self.edge == "top":
+                approaching = cy <= (bot_y + enter_margin)
+            else:
+                approaching = cy >= (top_y - enter_margin)
+            if approaching:
+                self._cursor_dodging = True
+                if self.isVisible():
+                    self.hide()
+
     def _tick(self) -> None:
+        # Check pointer proximity every 2nd tick (~32ms) so cursor never hits the overlay
+        self._dodge_tick_counter = (self._dodge_tick_counter + 1) & 1
+        if self._dodge_tick_counter == 0:
+            self._check_cursor_dodge()
+
+        if self._cursor_dodging:
+            if self.isVisible():
+                self.hide()
+            return
+
         target_alpha = 1.0 if (self._audio_active or self._track_playing) else 0.0
         alpha_step = 0.09 if target_alpha > self._visibility_alpha else 0.035
         self._visibility_alpha += (target_alpha - self._visibility_alpha) * alpha_step
@@ -570,6 +697,10 @@ class SoundHaloOverlay(QWidget):
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             label,
         )
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._pointer_reader.close()
+        super().closeEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
