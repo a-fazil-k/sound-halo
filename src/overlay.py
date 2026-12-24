@@ -10,7 +10,7 @@ import sys
 import time
 from typing import List, Tuple
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSlot
+from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -21,6 +21,7 @@ from PyQt6.QtGui import (
     QPen,
     QLinearGradient,
     QRadialGradient,
+    QRegion,
 )
 from PyQt6.QtWidgets import QWidget
 
@@ -249,10 +250,9 @@ class SoundHaloOverlay(QWidget):
             self.dodge_cursor = bool(dodge_cursor)
 
         self._pointer_reader = _X11PointerReader()
-        self._cursor_dodging = False
-        self._dodge_until: float = 0.0
-        self._last_pointer_pos: Tuple[int, int] | None = self._pointer_reader.get_pos()
-        self._dodge_tick_counter = 0
+        self._portal_x: int | None = None
+        self._portal_half_width: int = 110
+        self._portal_until: float = 0.0
 
         palette_hex = colors if colors and len(colors) >= 2 else DEFAULT_NEON_PALETTE
         self.palette = [QColor(c) for c in palette_hex]
@@ -290,6 +290,8 @@ class SoundHaloOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         if not self.dodge_cursor:
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        else:
+            self.setMouseTracking(True)
         self._sync_geometry()
 
         # 60 FPS animation loop
@@ -298,21 +300,48 @@ class SoundHaloOverlay(QWidget):
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start()
 
-    def _trigger_dodge(self, duration: float = 1.8) -> None:
-        self._cursor_dodging = True
-        self._dodge_until = time.monotonic() + duration
-        if self.isVisible():
-            self.hide()
+    def _apply_cursor_portal(self, local_x: int) -> None:
+        """Punch a clean 220px vertical cutout around local_x via ShapeBounding so clicks pass through."""
+        w = self.width()
+        h = self.height()
+        lx = max(0, min(w, int(local_x)))
+        # Avoid redundant XShape updates if portal barely moved
+        if self._portal_x is not None and abs(lx - self._portal_x) < 6:
+            return
+        self._portal_x = lx
+        left_w = max(0, lx - self._portal_half_width)
+        right_x = min(w, lx + self._portal_half_width)
+        right_w = max(0, w - right_x)
+
+        region = QRegion()
+        if left_w > 0:
+            region = region.united(QRegion(QRect(0, 0, left_w, h)))
+        if right_w > 0:
+            region = region.united(QRegion(QRect(right_x, 0, right_w, h)))
+        self.setMask(region)
+
+    def _clear_cursor_portal(self) -> None:
+        if self._portal_x is not None:
+            self._portal_x = None
+            self.clearMask()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         super().enterEvent(event)
         if self.dodge_cursor:
-            self._trigger_dodge(duration=1.8)
+            self._portal_until = time.monotonic() + 1.4
+            self._apply_cursor_portal(int(event.position().x()))
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        super().mouseMoveEvent(event)
+        if self.dodge_cursor:
+            self._portal_until = time.monotonic() + 1.4
+            self._apply_cursor_portal(int(event.position().x()))
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         super().mousePressEvent(event)
         if self.dodge_cursor:
-            self._trigger_dodge(duration=2.0)
+            self._portal_until = time.monotonic() + 1.6
+            self._apply_cursor_portal(int(event.position().x()))
 
     def _reapply_ghost_state(self) -> None:
         if os.environ.get("QT_QPA_PLATFORM") == "xcb" and self.isVisible():
@@ -375,59 +404,43 @@ class SoundHaloOverlay(QWidget):
         self._track_artist = artist
         self._track_playing = is_playing
 
-    def _check_cursor_dodge(self) -> None:
-        """Dodge only on active pointer movement or hover; never get stuck on stale Wayland coords."""
+    def _update_cursor_portal(self) -> None:
+        """Keep a live ShapeBounding portal open under the pointer whenever it approaches the HUD.
+
+        The aurora stays visible across the rest of the screen and never gets stuck hidden.
+        """
         if not self.dodge_cursor:
             return
 
         now = time.monotonic()
         pos = self._pointer_reader.get_pos()
-        moved = pos is not None and pos != self._last_pointer_pos
-        if pos is not None:
-            self._last_pointer_pos = pos
+        if pos is None:
+            if self._portal_x is not None and now >= self._portal_until:
+                self._clear_cursor_portal()
+            return
 
+        cx, cy = pos
         dpr = max(1.0, float(self.devicePixelRatioF()))
         top_y = self.y() * dpr
         bot_y = (self.y() + self.height()) * dpr
-        enter_margin = 22.0 * dpr
-        leave_margin = 36.0 * dpr
+        enter_margin = 28.0 * dpr
+        leave_margin = 44.0 * dpr
 
-        if self._cursor_dodging:
-            if pos is not None and moved:
-                _, cy = pos
-                in_zone = (cy <= bot_y + leave_margin) if self.edge == "top" else (cy >= top_y - leave_margin)
-                if in_zone:
-                    # User is actively moving/clicking in the top bar: keep staying out of the way
-                    self._dodge_until = now + 1.5
-                    return
-                # User moved clearly away from the strip -> return immediately
-                self._cursor_dodging = False
-                self._visibility_alpha = 0.0
-                return
+        near_strip = (
+            cy <= (bot_y + (leave_margin if self._portal_x is not None else enter_margin))
+            if self.edge == "top"
+            else cy >= (top_y - (leave_margin if self._portal_x is not None else enter_margin))
+        )
 
-            # If pointer froze (e.g. user moved to a native Wayland window), resume cleanly after timeout
-            if now >= self._dodge_until:
-                self._cursor_dodging = False
-                self._visibility_alpha = 0.0
-            return
-
-        # Not currently dodging: only trigger proximity dodge if pointer actively moved into the zone
-        if pos is not None and moved:
-            _, cy = pos
-            approaching = (cy <= bot_y + enter_margin) if self.edge == "top" else (cy >= top_y - enter_margin)
-            if approaching:
-                self._trigger_dodge(duration=1.8)
+        if near_strip:
+            local_x = int(round((cx / dpr) - self.x()))
+            self._portal_until = now + 1.2
+            self._apply_cursor_portal(local_x)
+        elif self._portal_x is not None and now >= self._portal_until - 0.9:
+            self._clear_cursor_portal()
 
     def _tick(self) -> None:
-        # Check pointer proximity every 2nd tick (~32ms) so cursor never hits the overlay
-        self._dodge_tick_counter = (self._dodge_tick_counter + 1) & 1
-        if self._dodge_tick_counter == 0:
-            self._check_cursor_dodge()
-
-        if self._cursor_dodging:
-            if self.isVisible():
-                self.hide()
-            return
+        self._update_cursor_portal()
 
         target_alpha = 1.0 if (self._audio_active or self._track_playing) else 0.0
         alpha_step = 0.09 if target_alpha > self._visibility_alpha else 0.035
