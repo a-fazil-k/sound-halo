@@ -1,4 +1,4 @@
-"""Entry point for SoundHalo HUD."""
+"""Entry point for Sound Halo."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ logging.basicConfig(
     format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
-logger = logging.getLogger("soundhalo")
+logger = logging.getLogger("sound-halo")
 
 
 def load_config(config_path: Path) -> Dict[str, Any]:
@@ -41,7 +41,7 @@ def load_config(config_path: Path) -> Dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="soundhalo-hud",
+        prog="sound-halo",
         description="Live neon desktop-edge audio spectrum visualizer & Now Playing HUD for Ubuntu Linux.",
     )
     parser.add_argument(
@@ -77,7 +77,7 @@ def main() -> int:
 
     # Pass only argv[0] so our --style CLI flag isn't intercepted by Qt's widget style parser
     app = QApplication([sys.argv[0]])
-    app.setApplicationName("SoundHalo HUD")
+    app.setApplicationName("Sound Halo")
     app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
 
@@ -114,7 +114,7 @@ def main() -> int:
         now_playing_thread.track_changed.connect(overlay.update_track)
 
     def shutdown() -> None:
-        logger.info("Shutting down SoundHalo HUD...")
+        logger.info("Shutting down Sound Halo...")
         overlay.close()
         audio_thread.stop()
         if now_playing_thread is not None:
@@ -133,7 +133,7 @@ def main() -> int:
     sigint_timer.timeout.connect(lambda: None)
 
     logger.info(
-        "SoundHalo HUD v%s started (style=%s, edge=%s, bands=%d). Play music/audio to see it glow! Ctrl+C to quit.",
+        "Sound Halo v%s started (style=%s, edge=%s, bands=%d). Play music/audio to see it glow! Ctrl+C to quit.",
         __version__,
         style,
         edge,

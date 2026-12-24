@@ -1,4 +1,4 @@
-# SoundHalo HUD
+# Sound Halo
 
 > Ultra-lightweight, click-through 60 FPS neon desktop-edge audio spectrum visualizer & Now Playing card for Ubuntu Linux.
 
@@ -7,7 +7,7 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-**SoundHalo HUD** listens directly to your Ubuntu system audio loopback (`parec` via PulseAudio / PipeWire-Pulse) and paints a silky-smooth, click-through neon visualizer along your screen edge — complete with automatic silence fade, headphone/Bluetooth hot-swap detection, and a live MPRIS2 Now Playing pill.
+**Sound Halo** listens directly to your Ubuntu system audio loopback (`parec` via PulseAudio / PipeWire-Pulse) and paints a silky-smooth, click-through neon visualizer along your screen edge — complete with automatic silence fade, headphone/Bluetooth hot-swap detection, and a live MPRIS2 Now Playing pill.
 
 ## Features
 
