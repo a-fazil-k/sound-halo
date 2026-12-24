@@ -142,8 +142,18 @@ class AudioSpectrumThread(QThread):
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            bufsize=0,
         )
+
+    @staticmethod
+    def _read_exact(stream, num_bytes: int) -> Optional[bytes]:
+        """Read exactly `num_bytes` from a pipe stream; return None only on true EOF."""
+        buf = bytearray()
+        while len(buf) < num_bytes:
+            piece = stream.read(num_bytes - len(buf))
+            if not piece:
+                return None
+            buf.extend(piece)
+        return bytes(buf)
 
     def _terminate_proc(self) -> None:
         if self._proc is not None:
@@ -178,13 +188,15 @@ class AudioSpectrumThread(QThread):
             assert self._proc.stdout is not None
 
             while self._running:
-                raw_bytes = self._proc.stdout.read(bytes_per_chunk)
-                if not raw_bytes or len(raw_bytes) < bytes_per_chunk:
+                raw_bytes = self._read_exact(self._proc.stdout, bytes_per_chunk)
+                if raw_bytes is None:
                     if not self._running:
                         break
                     # Restart stream cleanly if audio daemon switched devices
                     self._terminate_proc()
                     time.sleep(0.4)
+                    if not self._running:
+                        break
                     current_source = self.configured_device or get_default_monitor_source()
                     self._proc = self._spawn_parec(current_source)
                     assert self._proc.stdout is not None

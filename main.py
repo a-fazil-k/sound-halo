@@ -69,7 +69,8 @@ def main() -> int:
     edge = args.edge or str(config.get("edge", "bottom"))
     num_bands = int(config.get("num_bands", 48))
 
-    app = QApplication(sys.argv)
+    # Pass only argv[0] so our --style CLI flag isn't intercepted by Qt's widget style parser
+    app = QApplication([sys.argv[0]])
     app.setApplicationName("SoundHalo HUD")
     app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
