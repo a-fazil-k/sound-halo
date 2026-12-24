@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import sys
+import time
 from typing import List, Tuple
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSlot
@@ -116,8 +117,8 @@ class _X11PointerReader:
             self._dpy = None
 
 
-def apply_x11_ghost_overlay(win_id: int) -> bool:
-    """Configure X11/XWayland EWMH always-on-top + sticky + XFixes empty ShapeInput click-through."""
+def apply_x11_ghost_overlay(win_id: int, enable_input_shape: bool = True) -> bool:
+    """Configure X11/XWayland EWMH always-on-top + sticky (+ optional XFixes empty ShapeInput)."""
     if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
         return False
     try:
@@ -159,11 +160,12 @@ def apply_x11_ghost_overlay(win_id: int) -> bool:
             root = libx11.XDefaultRootWindow(dpy)
             wid = ctypes.c_ulong(win_id)
 
-            # 1. Set empty ShapeInput region via XFixes (100% click-through on XWayland & X11)
-            shape_input = 2
-            empty_region = libxfixes.XFixesCreateRegion(dpy, None, 0)
-            libxfixes.XFixesSetWindowShapeRegion(dpy, wid, shape_input, 0, 0, empty_region)
-            libxfixes.XFixesDestroyRegion(dpy, empty_region)
+            # 1. Set empty ShapeInput region via XFixes on pure X11
+            if enable_input_shape:
+                shape_input = 2
+                empty_region = libxfixes.XFixesCreateRegion(dpy, None, 0)
+                libxfixes.XFixesSetWindowShapeRegion(dpy, wid, shape_input, 0, 0, empty_region)
+                libxfixes.XFixesDestroyRegion(dpy, empty_region)
 
             # 2. Request EWMH ABOVE + STICKY + SKIP_TASKBAR + SKIP_PAGER from Mutter
             wm_state = libx11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
@@ -248,6 +250,8 @@ class SoundHaloOverlay(QWidget):
 
         self._pointer_reader = _X11PointerReader()
         self._cursor_dodging = False
+        self._dodge_until: float = 0.0
+        self._last_pointer_pos: Tuple[int, int] | None = self._pointer_reader.get_pos()
         self._dodge_tick_counter = 0
 
         palette_hex = colors if colors and len(colors) >= 2 else DEFAULT_NEON_PALETTE
@@ -272,15 +276,20 @@ class SoundHaloOverlay(QWidget):
         flags = (
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.WindowDoesNotAcceptFocus
             | Qt.WindowType.Tool
         )
+        # On pure X11 (where dodge_cursor is False), enable full XShapeInput passthrough.
+        # On GNOME Wayland + XWayland (where dodge_cursor is True), keep hover events active
+        # so enterEvent triggers an instant 0ms dodge the moment the pointer touches the HUD.
+        if not self.dodge_cursor:
+            flags |= Qt.WindowType.WindowTransparentForInput
 
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        if not self.dodge_cursor:
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._sync_geometry()
 
         # 60 FPS animation loop
@@ -289,15 +298,30 @@ class SoundHaloOverlay(QWidget):
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start()
 
+    def _trigger_dodge(self, duration: float = 1.8) -> None:
+        self._cursor_dodging = True
+        self._dodge_until = time.monotonic() + duration
+        if self.isVisible():
+            self.hide()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        super().enterEvent(event)
+        if self.dodge_cursor:
+            self._trigger_dodge(duration=1.8)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        super().mousePressEvent(event)
+        if self.dodge_cursor:
+            self._trigger_dodge(duration=2.0)
+
     def _reapply_ghost_state(self) -> None:
         if os.environ.get("QT_QPA_PLATFORM") == "xcb" and self.isVisible():
-            apply_x11_ghost_overlay(int(self.winId()))
+            apply_x11_ghost_overlay(int(self.winId()), enable_input_shape=not self.dodge_cursor)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         if os.environ.get("QT_QPA_PLATFORM") == "xcb":
-            # Apply immediately and once more after Mutter finishes mapping the XWayland surface
-            apply_x11_ghost_overlay(int(self.winId()))
+            apply_x11_ghost_overlay(int(self.winId()), enable_input_shape=not self.dodge_cursor)
             QTimer.singleShot(80, self._reapply_ghost_state)
             QTimer.singleShot(250, self._reapply_ghost_state)
 
@@ -352,36 +376,47 @@ class SoundHaloOverlay(QWidget):
         self._track_playing = is_playing
 
     def _check_cursor_dodge(self) -> None:
-        """Instantly hide the overlay whenever the pointer approaches it on GNOME Wayland."""
+        """Dodge only on active pointer movement or hover; never get stuck on stale Wayland coords."""
         if not self.dodge_cursor:
             return
+
+        now = time.monotonic()
         pos = self._pointer_reader.get_pos()
-        if pos is None:
-            return
-        _, cy = pos
+        moved = pos is not None and pos != self._last_pointer_pos
+        if pos is not None:
+            self._last_pointer_pos = pos
+
         dpr = max(1.0, float(self.devicePixelRatioF()))
         top_y = self.y() * dpr
         bot_y = (self.y() + self.height()) * dpr
-        enter_margin = 28.0 * dpr
-        leave_margin = 48.0 * dpr
+        enter_margin = 22.0 * dpr
+        leave_margin = 36.0 * dpr
 
         if self._cursor_dodging:
-            if self.edge == "top":
-                still_near = cy <= (bot_y + leave_margin)
-            else:
-                still_near = cy >= (top_y - leave_margin)
-            if not still_near:
+            if pos is not None and moved:
+                _, cy = pos
+                in_zone = (cy <= bot_y + leave_margin) if self.edge == "top" else (cy >= top_y - leave_margin)
+                if in_zone:
+                    # User is actively moving/clicking in the top bar: keep staying out of the way
+                    self._dodge_until = now + 1.5
+                    return
+                # User moved clearly away from the strip -> return immediately
                 self._cursor_dodging = False
                 self._visibility_alpha = 0.0
-        else:
-            if self.edge == "top":
-                approaching = cy <= (bot_y + enter_margin)
-            else:
-                approaching = cy >= (top_y - enter_margin)
+                return
+
+            # If pointer froze (e.g. user moved to a native Wayland window), resume cleanly after timeout
+            if now >= self._dodge_until:
+                self._cursor_dodging = False
+                self._visibility_alpha = 0.0
+            return
+
+        # Not currently dodging: only trigger proximity dodge if pointer actively moved into the zone
+        if pos is not None and moved:
+            _, cy = pos
+            approaching = (cy <= bot_y + enter_margin) if self.edge == "top" else (cy >= top_y - enter_margin)
             if approaching:
-                self._cursor_dodging = True
-                if self.isVisible():
-                    self.hide()
+                self._trigger_dodge(duration=1.8)
 
     def _tick(self) -> None:
         # Check pointer proximity every 2nd tick (~32ms) so cursor never hits the overlay
