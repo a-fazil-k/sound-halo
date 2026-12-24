@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import logging
 import math
+import os
+import sys
 from typing import List, Tuple
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSlot
@@ -11,13 +15,67 @@ from PyQt6.QtGui import (
     QColor,
     QFont,
     QGuiApplication,
-    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
+    QLinearGradient,
     QRadialGradient,
 )
 from PyQt6.QtWidgets import QWidget
+
+logger = logging.getLogger(__name__)
+
+
+def apply_x11_ghost_passthrough(win_id: int) -> bool:
+    """Set an empty X11 ShapeInput region via libXext so 100% of clicks pass through like a ghost."""
+    if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
+        return False
+    try:
+        libx11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        libxext = ctypes.cdll.LoadLibrary("libXext.so.6")
+
+        libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        libx11.XOpenDisplay.restype = ctypes.c_void_p
+        libx11.XFlush.argtypes = [ctypes.c_void_p]
+        libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        # XShapeCombineRectangles(display, dest, dest_kind, x_off, y_off, rects, n_rects, op, ordering)
+        libxext.XShapeCombineRectangles.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+
+        dpy = libx11.XOpenDisplay(None)
+        if not dpy:
+            return False
+        try:
+            shape_input = 2  # ShapeInput
+            shape_set = 0    # ShapeSet
+            libxext.XShapeCombineRectangles(
+                dpy,
+                ctypes.c_ulong(win_id),
+                shape_input,
+                0,
+                0,
+                None,
+                0,
+                shape_set,
+                0,
+            )
+            libx11.XFlush(dpy)
+            return True
+        finally:
+            libx11.XCloseDisplay(dpy)
+    except Exception as exc:
+        logger.debug("XShapeInput passthrough skipped: %s", exc)
+        return False
 
 
 DEFAULT_NEON_PALETTE = [
@@ -48,6 +106,7 @@ class SoundHaloOverlay(QWidget):
         style: str = "halo",
         edge: str = "top",
         height: int = 168,
+        opacity: float = 0.42,
         colors: List[str] | None = None,
         show_now_playing: bool = True,
         mirror: bool = True,
@@ -58,6 +117,7 @@ class SoundHaloOverlay(QWidget):
         self.style_mode = style.strip().lower()
         self.edge = edge.strip().lower()
         self.hud_height = max(84, height)
+        self.master_opacity = max(0.12, min(1.0, float(opacity)))
         self.show_now_playing = show_now_playing
         self.mirror = mirror
 
@@ -80,14 +140,22 @@ class SoundHaloOverlay(QWidget):
         self._track_artist: str = ""
         self._track_playing: bool = False
 
-        self.setWindowFlags(
+        flags = (
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
             | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.Tool
         )
+        # Under X11 / XWayland (xcb), override-redirect keeps the HUD strictly above
+        # all windows across workspaces and completely invisible to focus / Alt+Tab.
+        if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
+            flags |= Qt.WindowType.X11BypassWindowManagerHint
+
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._sync_geometry()
 
         # 60 FPS animation loop
@@ -95,6 +163,11 @@ class SoundHaloOverlay(QWidget):
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if os.environ.get("QT_QPA_PLATFORM") == "xcb":
+            apply_x11_ghost_passthrough(int(self.winId()))
 
     def _sync_geometry(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -313,15 +386,16 @@ class SoundHaloOverlay(QWidget):
         painter.setBrush(QBrush(self._make_horizontal_gradient(w, int(115 * alpha_mul), shift_offset=0.0)))
         painter.drawPath(front_fill)
 
-        # Layered neon glow + crisp bright core line
+        # Layered neon glow + crisp bright core line (outline stays vibrant while fill stays airy)
+        line_mul = min(1.0, alpha_mul * 1.5)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(125 * alpha_mul), shift_offset=0.0)), 11.0))
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(115 * alpha_mul), shift_offset=0.0)), 10.0))
         painter.drawPath(front_curve)
-        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(245 * alpha_mul), shift_offset=0.0)), 3.2))
+        painter.setPen(QPen(QBrush(self._make_horizontal_gradient(w, int(245 * line_mul), shift_offset=0.0)), 3.2))
         painter.drawPath(front_curve)
 
         # Subtle white-hot shimmer highlight on punchy peaks
-        shimmer_alpha = int((60 + 135 * self._smooth_bass) * alpha_mul)
+        shimmer_alpha = int((65 + 140 * self._smooth_bass) * line_mul)
         painter.setPen(QPen(QColor(255, 255, 255, shimmer_alpha), 1.3))
         painter.drawPath(front_curve)
 
@@ -461,7 +535,8 @@ class SoundHaloOverlay(QWidget):
 
         w = float(self.width())
         h = float(self.height())
-        alpha_mul = self._visibility_alpha
+        # Combine silence fade with user-configurable ghost opacity so windows underneath stay readable
+        alpha_mul = self._visibility_alpha * self.master_opacity
 
         if self.style_mode == "wave":
             self._draw_wave(painter, w, h, alpha_mul)
@@ -470,5 +545,7 @@ class SoundHaloOverlay(QWidget):
         else:
             self._draw_bars(painter, w, h, alpha_mul)
 
-        self._draw_now_playing_pill(painter, w, h, alpha_mul)
+        # Keep Now Playing pill slightly crisper than the background aurora while remaining translucent
+        pill_alpha = min(0.82, self._visibility_alpha * (self.master_opacity + 0.25))
+        self._draw_now_playing_pill(painter, w, h, pill_alpha)
         painter.end()

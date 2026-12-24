@@ -5,10 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
 from typing import Any, Dict
+
+# Prefer XWayland (xcb) on Linux desktops when DISPLAY is available so GNOME honors
+# always-on-top override-redirect and XShapeInput ghost click-through overlays.
+if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
@@ -79,7 +85,8 @@ def main() -> int:
         num_bands=num_bands,
         style=style,
         edge=edge,
-        height=int(config.get("height", 112)),
+        height=int(config.get("height", 168)),
+        opacity=float(config.get("opacity", 0.42)),
         colors=config.get("colors"),
         show_now_playing=bool(config.get("show_now_playing", True)),
         mirror=bool(config.get("mirror", True)),

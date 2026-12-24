@@ -2,6 +2,7 @@
   "style": "halo",
   "edge": "top",
   "height": 168,
+  "opacity": 0.42,
   "num_bands": 48,
   "sensitivity": 1.35,
   "mirror": true,
