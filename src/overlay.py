@@ -45,9 +45,9 @@ class SoundHaloOverlay(QWidget):
     def __init__(
         self,
         num_bands: int = 48,
-        style: str = "bars",
-        edge: str = "bottom",
-        height: int = 156,
+        style: str = "halo",
+        edge: str = "top",
+        height: int = 168,
         colors: List[str] | None = None,
         show_now_playing: bool = True,
         mirror: bool = True,
@@ -99,18 +99,15 @@ class SoundHaloOverlay(QWidget):
     def _sync_geometry(self) -> None:
         screen = QGuiApplication.primaryScreen()
         if screen is None:
-            self.setGeometry(0, 924, 1920, self.hud_height)
+            self.setFixedSize(1920, self.hud_height)
+            self.move(0, 0 if self.edge == "top" else 912)
             return
-        geo = screen.geometry()
+        geo = screen.availableGeometry() if self.edge == "top" else screen.geometry()
+        self.setFixedSize(geo.width(), self.hud_height)
         if self.edge == "top":
-            self.setGeometry(geo.x(), geo.y(), geo.width(), self.hud_height)
+            self.move(geo.x(), geo.y())
         else:
-            self.setGeometry(
-                geo.x(),
-                geo.y() + geo.height() - self.hud_height,
-                geo.width(),
-                self.hud_height,
-            )
+            self.move(geo.x(), geo.y() + geo.height() - self.hud_height)
 
     def _sample_palette(self, t: float, alpha: int = 255) -> QColor:
         """Cyclic smooth color sampling so the neon rainbow drifts seamlessly without seams."""
@@ -225,27 +222,27 @@ class SoundHaloOverlay(QWidget):
     ) -> List[QPointF]:
         """Combine live FFT spectrum with flowing harmonic ripples for organic wave motion."""
         n = len(vals)
-        base_y = 4.0 if self.edge == "top" else (h - 4.0)
+        base_y = 0.0 if self.edge == "top" else h
         sign = 1.0 if self.edge == "top" else -1.0
         max_h = h * amp_scale
 
         pts: List[QPointF] = []
         for i in range(n):
             u = i / max(1, n - 1)
-            # Soft edge taper so ends tuck gracefully into the corners
-            edge_env = math.sin(u * math.pi) ** 0.45
+            # Keep corners gently lifted while letting full-width waves cascade downward
+            edge_env = math.sin(u * math.pi) ** 0.35
             spec = vals[i]
 
-            # Two layered harmonic waves modulated by live music energy
-            energy = 0.22 + 0.55 * self._smooth_bass + 0.45 * self._smooth_mid
+            # Layered harmonic ripples modulated by live music energy
+            energy = 0.28 + 0.55 * self._smooth_bass + 0.45 * self._smooth_mid
             ripple = (
-                0.55 * math.sin(u * math.pi * freq_mult + self._phase + phase_offset)
-                + 0.35 * math.cos(u * math.pi * (freq_mult * 1.65) - self._phase * 1.35 + phase_offset)
+                0.58 * math.sin(u * math.pi * freq_mult + self._phase + phase_offset)
+                + 0.36 * math.cos(u * math.pi * (freq_mult * 1.7) - self._phase * 1.35 + phase_offset)
             )
             ripple_norm = (ripple + 1.0) * 0.5 * ripple_strength * energy
 
-            height_val = min(1.0, (spec * 0.85 + ripple_norm)) * (0.35 + 0.65 * edge_env)
-            y = base_y + sign * (4.0 + height_val * max_h)
+            height_val = min(1.0, (spec * 0.88 + ripple_norm)) * (0.28 + 0.72 * edge_env)
+            y = base_y + sign * (6.0 + height_val * max_h)
             pts.append(QPointF(u * w, y))
         return pts
 

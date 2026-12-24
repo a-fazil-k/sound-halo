@@ -1,7 +1,7 @@
 {
   "style": "halo",
-  "edge": "bottom",
-  "height": 156,
+  "edge": "top",
+  "height": 168,
   "num_bands": 48,
   "sensitivity": 1.35,
   "mirror": true,
