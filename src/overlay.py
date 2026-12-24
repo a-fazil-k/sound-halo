@@ -26,55 +26,99 @@ from PyQt6.QtWidgets import QWidget
 logger = logging.getLogger(__name__)
 
 
-def apply_x11_ghost_passthrough(win_id: int) -> bool:
-    """Set an empty X11 ShapeInput region via libXext so 100% of clicks pass through like a ghost."""
+class _XClientMessageData(ctypes.Union):
+    _fields_ = [("l", ctypes.c_long * 5)]
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", _XClientMessageData),
+    ]
+
+
+def apply_x11_ghost_overlay(win_id: int) -> bool:
+    """Configure X11/XWayland EWMH always-on-top + sticky + XFixes empty ShapeInput click-through."""
     if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
         return False
     try:
         libx11 = ctypes.cdll.LoadLibrary("libX11.so.6")
-        libxext = ctypes.cdll.LoadLibrary("libXext.so.6")
+        libxfixes = ctypes.cdll.LoadLibrary("libXfixes.so.3")
 
         libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         libx11.XOpenDisplay.restype = ctypes.c_void_p
-        libx11.XFlush.argtypes = [ctypes.c_void_p]
+        libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        libx11.XDefaultRootWindow.restype = ctypes.c_ulong
+        libx11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        libx11.XInternAtom.restype = ctypes.c_ulong
+        libx11.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        libx11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
 
-        # XShapeCombineRectangles(display, dest, dest_kind, x_off, y_off, rects, n_rects, op, ordering)
-        libxext.XShapeCombineRectangles.argtypes = [
+        libxfixes.XFixesCreateRegion.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        libxfixes.XFixesCreateRegion.restype = ctypes.c_ulong
+        libxfixes.XFixesSetWindowShapeRegion.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
+            ctypes.c_ulong,
         ]
+        libxfixes.XFixesDestroyRegion.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
 
         dpy = libx11.XOpenDisplay(None)
         if not dpy:
             return False
         try:
-            shape_input = 2  # ShapeInput
-            shape_set = 0    # ShapeSet
-            libxext.XShapeCombineRectangles(
-                dpy,
-                ctypes.c_ulong(win_id),
-                shape_input,
-                0,
-                0,
-                None,
-                0,
-                shape_set,
-                0,
-            )
-            libx11.XFlush(dpy)
+            root = libx11.XDefaultRootWindow(dpy)
+            wid = ctypes.c_ulong(win_id)
+
+            # 1. Set empty ShapeInput region via XFixes (100% click-through on XWayland & X11)
+            shape_input = 2
+            empty_region = libxfixes.XFixesCreateRegion(dpy, None, 0)
+            libxfixes.XFixesSetWindowShapeRegion(dpy, wid, shape_input, 0, 0, empty_region)
+            libxfixes.XFixesDestroyRegion(dpy, empty_region)
+
+            # 2. Request EWMH ABOVE + STICKY + SKIP_TASKBAR + SKIP_PAGER from Mutter
+            wm_state = libx11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+            atom_above = libx11.XInternAtom(dpy, b"_NET_WM_STATE_ABOVE", 0)
+            atom_sticky = libx11.XInternAtom(dpy, b"_NET_WM_STATE_STICKY", 0)
+            atom_skip_tb = libx11.XInternAtom(dpy, b"_NET_WM_STATE_SKIP_TASKBAR", 0)
+            atom_skip_pg = libx11.XInternAtom(dpy, b"_NET_WM_STATE_SKIP_PAGER", 0)
+
+            event_mask = (1 << 19) | (1 << 20)  # SubstructureNotifyMask | SubstructureRedirectMask
+            for a1, a2 in ((atom_above, atom_sticky), (atom_skip_tb, atom_skip_pg)):
+                ev = _XClientMessageEvent()
+                ev.type = 33  # ClientMessage
+                ev.window = win_id
+                ev.message_type = wm_state
+                ev.format = 32
+                ev.data.l[0] = 1  # _NET_WM_STATE_ADD
+                ev.data.l[1] = a1
+                ev.data.l[2] = a2
+                ev.data.l[3] = 2  # source indication: pager/utility
+                ev.data.l[4] = 0
+                libx11.XSendEvent(dpy, root, 0, event_mask, ctypes.byref(ev))
+
+            libx11.XSync(dpy, 0)
             return True
         finally:
             libx11.XCloseDisplay(dpy)
     except Exception as exc:
-        logger.debug("XShapeInput passthrough skipped: %s", exc)
+        logger.debug("X11 ghost overlay setup skipped: %s", exc)
         return False
 
 
@@ -147,10 +191,6 @@ class SoundHaloOverlay(QWidget):
             | Qt.WindowType.WindowDoesNotAcceptFocus
             | Qt.WindowType.Tool
         )
-        # Under X11 / XWayland (xcb), override-redirect keeps the HUD strictly above
-        # all windows across workspaces and completely invisible to focus / Alt+Tab.
-        if sys.platform.startswith("linux") and os.environ.get("QT_QPA_PLATFORM") == "xcb":
-            flags |= Qt.WindowType.X11BypassWindowManagerHint
 
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -164,10 +204,17 @@ class SoundHaloOverlay(QWidget):
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start()
 
+    def _reapply_ghost_state(self) -> None:
+        if os.environ.get("QT_QPA_PLATFORM") == "xcb" and self.isVisible():
+            apply_x11_ghost_overlay(int(self.winId()))
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         if os.environ.get("QT_QPA_PLATFORM") == "xcb":
-            apply_x11_ghost_passthrough(int(self.winId()))
+            # Apply immediately and once more after Mutter finishes mapping the XWayland surface
+            apply_x11_ghost_overlay(int(self.winId()))
+            QTimer.singleShot(80, self._reapply_ghost_state)
+            QTimer.singleShot(250, self._reapply_ghost_state)
 
     def _sync_geometry(self) -> None:
         screen = QGuiApplication.primaryScreen()
