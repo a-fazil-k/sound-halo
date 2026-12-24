@@ -307,7 +307,8 @@ class SoundHaloOverlay(QWidget):
         self._portal_y: int | None = None
         self._portal_half_width: int = 28
         self._portal_feather_radius: float = 48.0
-        self._portal_until: float = 0.0
+        self._last_pointer_pos: Tuple[int, int] | None = self._pointer_reader.get_pos()
+        self._last_pointer_move_ts: float = 0.0
         self._screen_x: int = 0
         self._screen_y: int = 0
         self._full_width: int = 1920
@@ -366,7 +367,7 @@ class SoundHaloOverlay(QWidget):
         h = self.hud_height
         lx = max(0, min(w, int(local_x)))
         ly = max(0, min(h, int(local_y))) if local_y is not None else (self._portal_y if self._portal_y is not None else h // 2)
-        self._portal_until = time.monotonic() + 1.1
+        self._last_pointer_move_ts = time.monotonic()
         self._portal_y = ly
 
         if self._portal_x is not None and abs(lx - self._portal_x) < 4:
@@ -501,35 +502,42 @@ class SoundHaloOverlay(QWidget):
         self._track_playing = is_playing
 
     def _update_cursor_portal(self) -> None:
-        """Keep a physical empty-air gap open under the pointer whenever it approaches the HUD."""
+        """Open circular portal while pointer moves in strip; close immediately on exit or stale freeze."""
         if not self.dodge_cursor:
             return
 
         now = time.monotonic()
         pos = self._pointer_reader.get_pos()
         if pos is None:
-            if self._portal_x is not None and now >= self._portal_until:
+            if self._portal_x is not None and (now - self._last_pointer_move_ts) >= 0.45:
                 self._close_physical_split()
             return
+
+        moved = pos != self._last_pointer_pos
+        if moved:
+            self._last_pointer_pos = pos
+            self._last_pointer_move_ts = now
 
         cx, cy = pos
         dpr = max(1.0, float(self.devicePixelRatioF()))
         top_y = self._screen_y * dpr
         bot_y = (self._screen_y + self.hud_height) * dpr
-        enter_margin = 28.0 * dpr
-        leave_margin = 44.0 * dpr
+        margin = 12.0 * dpr
 
-        near_strip = (
-            cy <= (bot_y + (leave_margin if self._portal_x is not None else enter_margin))
-            if self.edge == "top"
-            else cy >= (top_y - (leave_margin if self._portal_x is not None else enter_margin))
-        )
+        near_strip = (cy <= bot_y + margin) if self.edge == "top" else (cy >= top_y - margin)
 
-        if near_strip:
+        if not near_strip:
+            # Cursor clearly left the wave strip -> close portal immediately (0ms delay)
+            if self._portal_x is not None:
+                self._close_physical_split()
+            return
+
+        if moved:
             local_x = int(round((cx / dpr) - self._screen_x))
             local_y = int(round((cy / dpr) - self._screen_y))
             self._open_physical_split(local_x, local_y)
-        elif self._portal_x is not None and now >= self._portal_until - 0.8:
+        elif self._portal_x is not None and (now - self._last_pointer_move_ts) >= 0.45:
+            # Pointer froze (e.g. user moved into a native Wayland window below) -> close cleanly
             self._close_physical_split()
 
     def _tick(self) -> None:
